@@ -13,11 +13,11 @@ import java.time.Instant;
 @NoArgsConstructor
 @AllArgsConstructor
 public class Account {
-
     private Long id;
+    private Long userId;
+    private String ownerName;
+    private String ownerEmail;
     private String accountNumber;
-    private String holderName;
-    private String email;
     private AccountType accountType;
     private AccountStatus status;
     private BigDecimal balance;

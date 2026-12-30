@@ -3,7 +3,6 @@ package com.neo.account.repository;
 import com.neo.account.domain.Account;
 import com.neo.account.domain.AccountStatus;
 import com.neo.account.domain.AccountType;
-import com.neo.account.domain.LedgerEntry;
 import com.neo.account.dto.AccountRowMappers;
 import com.neo.common.db.JdbcHelper;
 import com.neo.common.db.PageRequest;
@@ -12,151 +11,124 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Repository;
 
 import java.math.BigDecimal;
-import java.sql.SQLException;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
-/**
- * Data access layer for accounts and ledger_entries built entirely on JdbcHelper.
- */
 @Repository
 @RequiredArgsConstructor
 public class AccountRepository {
 
-    private static final Set<String> ACCOUNT_SORT_COLUMNS = Set.of(
-            "id", "account_number", "holder_name", "balance", "status", "account_type", "created_at"
+    private static final Set<String> SORT_COLUMNS = Set.of(
+            "id", "user_id", "account_number", "account_type", "status", "balance", "created_at", "updated_at"
     );
 
-    private static final Set<String> LEDGER_SORT_COLUMNS = Set.of(
-            "id", "entry_type", "amount", "created_at"
-    );
+    private static final String BASE_SELECT = """
+            SELECT a.id, a.user_id, u.full_name AS owner_name, u.email AS owner_email,
+                   a.account_number, a.account_type, a.status, a.balance, a.currency,
+                   a.created_at, a.updated_at
+            FROM accounts a
+            JOIN users u ON u.id = a.user_id
+            """;
 
     private final JdbcHelper jdbcHelper;
 
     public Long insert(Account account) {
         String sql = """
-                INSERT INTO accounts (account_number, holder_name, email, account_type, status, balance, currency)
-                VALUES (:accountNumber, :holderName, :email, :accountType, :status, :balance, :currency)
+                INSERT INTO accounts (user_id, account_number, account_type, status, balance, currency)
+                VALUES (:userId, :accountNumber, :accountType, :status, :balance, :currency)
                 """;
-        Map<String, Object> params = Map.of(
-                "accountNumber", account.getAccountNumber(),
-                "holderName", account.getHolderName(),
-                "email", account.getEmail(),
-                "accountType", account.getAccountType().name(),
-                "status", account.getStatus().name(),
-                "balance", account.getBalance(),
-                "currency", account.getCurrency()
-        );
+        Map<String, Object> params = new HashMap<>();
+        params.put("userId", account.getUserId());
+        params.put("accountNumber", account.getAccountNumber());
+        params.put("accountType", account.getAccountType().name());
+        params.put("status", account.getStatus().name());
+        params.put("balance", account.getBalance());
+        params.put("currency", account.getCurrency());
         return jdbcHelper.insertAndReturnKey(sql, params, "id");
-    }
-
-    public int[] batchInsert(List<Account> accounts) {
-        String sql = """
-                INSERT INTO accounts (account_number, holder_name, email, account_type, status, balance, currency)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """;
-        return jdbcHelper.batchUpdate(sql, accounts, (ps, account) -> {
-            try {
-                ps.setString(1, account.getAccountNumber());
-                ps.setString(2, account.getHolderName());
-                ps.setString(3, account.getEmail());
-                ps.setString(4, account.getAccountType().name());
-                ps.setString(5, account.getStatus().name());
-                ps.setBigDecimal(6, account.getBalance());
-                ps.setString(7, account.getCurrency());
-            } catch (SQLException ex) {
-                throw new IllegalStateException("Failed to bind batch insert parameters", ex);
-            }
-        });
     }
 
     public Optional<Account> findById(Long id) {
-        String sql = "SELECT * FROM accounts WHERE id = ?";
-        return jdbcHelper.queryOptional(sql, AccountRowMappers.ACCOUNT_MAPPER, id);
+        return jdbcHelper.queryOptional(BASE_SELECT + " WHERE a.id = ?", AccountRowMappers.ACCOUNT_ROW_MAPPER, id);
     }
 
     public Optional<Account> findByAccountNumber(String accountNumber) {
-        String sql = "SELECT * FROM accounts WHERE account_number = ?";
-        return jdbcHelper.queryOptional(sql, AccountRowMappers.ACCOUNT_MAPPER, accountNumber);
+        return jdbcHelper.queryOptional(
+                BASE_SELECT + " WHERE a.account_number = ?",
+                AccountRowMappers.ACCOUNT_ROW_MAPPER,
+                accountNumber
+        );
     }
 
-    public PageResult<Account> findAllPaged(AccountStatus status, AccountType type, PageRequest pageRequest) {
+    public long countNonClosedAccountsByUserId(Long userId) {
+        return jdbcHelper.count(
+                "SELECT COUNT(*) FROM accounts WHERE user_id = ? AND status <> 'CLOSED'",
+                userId
+        );
+    }
+
+    public long countAllAccountsByUserId(Long userId) {
+        return jdbcHelper.count("SELECT COUNT(*) FROM accounts WHERE user_id = ?", userId);
+    }
+
+    public PageResult<Account> findAllPaged(
+            Long userId,
+            AccountStatus status,
+            AccountType type,
+            PageRequest pageRequest
+    ) {
         StringBuilder where = new StringBuilder(" WHERE 1=1");
         Map<String, Object> params = new HashMap<>();
 
+        if (userId != null) {
+            where.append(" AND a.user_id = :userId");
+            params.put("userId", userId);
+        }
         if (status != null) {
-            where.append(" AND status = :status");
+            where.append(" AND a.status = :status");
             params.put("status", status.name());
         }
         if (type != null) {
-            where.append(" AND account_type = :type");
+            where.append(" AND a.account_type = :type");
             params.put("type", type.name());
         }
 
-        String baseSql = "SELECT * FROM accounts" + where;
-        String countSql = "SELECT COUNT(*) FROM accounts" + where;
+        String dataSql = BASE_SELECT + where;
+        String countSql = "SELECT COUNT(*) FROM accounts a" + where;
+
         return jdbcHelper.queryPaged(
-                baseSql, countSql, params, pageRequest,
-                AccountRowMappers.ACCOUNT_MAPPER, ACCOUNT_SORT_COLUMNS, "id"
+                dataSql, countSql, params, pageRequest, AccountRowMappers.ACCOUNT_ROW_MAPPER, SORT_COLUMNS, "id"
         );
     }
 
-    public void updateDetails(Long id, String holderName, String email) {
+    public int update(Long id, AccountType type, AccountStatus status, String currency) {
         String sql = """
                 UPDATE accounts
-                SET holder_name = ?, email = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
+                SET account_type = :type,
+                    status = :status,
+                    currency = :currency,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = :id
                 """;
-        jdbcHelper.updateExpectingOne(sql, "Account not found with id: " + id, holderName, email, id);
+        Map<String, Object> params = new HashMap<>();
+        params.put("id", id);
+        params.put("type", type.name());
+        params.put("status", status.name());
+        params.put("currency", currency);
+        return jdbcHelper.updateNamed(sql, params);
     }
 
-    public void updateStatus(Long id, AccountStatus status) {
+    public int updateBalance(Long id, BigDecimal newBalance) {
         String sql = """
                 UPDATE accounts
-                SET status = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
+                SET balance = :balance,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = :id
                 """;
-        jdbcHelper.updateExpectingOne(sql, "Account not found with id: " + id, status.name(), id);
-    }
-
-    public void updateBalance(Long id, BigDecimal newBalance) {
-        String sql = """
-                UPDATE accounts
-                SET balance = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-                """;
-        jdbcHelper.updateExpectingOne(sql, "Account not found with id: " + id, newBalance, id);
-    }
-
-    public boolean existsById(Long id) {
-        return jdbcHelper.exists("SELECT COUNT(*) FROM accounts WHERE id = ?", id);
-    }
-
-    public Long insertLedgerEntry(LedgerEntry entry) {
-        String sql = """
-                INSERT INTO ledger_entries (account_id, entry_type, amount, balance_after, description)
-                VALUES (:accountId, :entryType, :amount, :balanceAfter, :description)
-                """;
-        Map<String, Object> params = Map.of(
-                "accountId", entry.getAccountId(),
-                "entryType", entry.getEntryType(),
-                "amount", entry.getAmount(),
-                "balanceAfter", entry.getBalanceAfter(),
-                "description", entry.getDescription()
-        );
-        return jdbcHelper.insertAndReturnKey(sql, params, "id");
-    }
-
-    public PageResult<LedgerEntry> findLedgerByAccountPaged(Long accountId, PageRequest pageRequest) {
-        String baseSql = "SELECT * FROM ledger_entries WHERE account_id = :accountId";
-        String countSql = "SELECT COUNT(*) FROM ledger_entries WHERE account_id = :accountId";
-        Map<String, Object> params = Map.of("accountId", accountId);
-        return jdbcHelper.queryPaged(
-                baseSql, countSql, params, pageRequest,
-                AccountRowMappers.LEDGER_MAPPER, LEDGER_SORT_COLUMNS, "created_at"
-        );
+        Map<String, Object> params = new HashMap<>();
+        params.put("id", id);
+        params.put("balance", newBalance);
+        return jdbcHelper.updateNamed(sql, params);
     }
 }

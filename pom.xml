@@ -22,7 +22,7 @@
     <modules>
         <module>neo-common-lib</module>
         <module>neo-account-service</module>
-        <module>neo-transfer-service</module>
+        <module>neo-transaction-service</module>
     </modules>
 
     <properties>

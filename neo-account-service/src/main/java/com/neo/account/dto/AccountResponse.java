@@ -16,11 +16,11 @@ import java.time.Instant;
 @NoArgsConstructor
 @AllArgsConstructor
 public class AccountResponse {
-
     private Long id;
+    private Long userId;
+    private String ownerName;
+    private String ownerEmail;
     private String accountNumber;
-    private String holderName;
-    private String email;
     private AccountType accountType;
     private AccountStatus status;
     private BigDecimal balance;
@@ -31,9 +31,10 @@ public class AccountResponse {
     public static AccountResponse from(Account account) {
         return AccountResponse.builder()
                 .id(account.getId())
+                .userId(account.getUserId())
+                .ownerName(account.getOwnerName())
+                .ownerEmail(account.getOwnerEmail())
                 .accountNumber(account.getAccountNumber())
-                .holderName(account.getHolderName())
-                .email(account.getEmail())
                 .accountType(account.getAccountType())
                 .status(account.getStatus())
                 .balance(account.getBalance())

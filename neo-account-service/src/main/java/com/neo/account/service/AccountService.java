@@ -3,14 +3,12 @@ package com.neo.account.service;
 import com.neo.account.domain.Account;
 import com.neo.account.domain.AccountStatus;
 import com.neo.account.domain.AccountType;
-import com.neo.account.domain.LedgerEntry;
 import com.neo.account.dto.AccountResponse;
-import com.neo.account.dto.AmountRequest;
+import com.neo.account.dto.BalanceAdjustRequest;
 import com.neo.account.dto.CreateAccountRequest;
-import com.neo.account.dto.InternalTransferRequest;
-import com.neo.account.dto.LedgerEntryResponse;
 import com.neo.account.dto.UpdateAccountRequest;
 import com.neo.account.repository.AccountRepository;
+import com.neo.account.repository.UserRepository;
 import com.neo.common.db.PageRequest;
 import com.neo.common.db.PageResult;
 import com.neo.common.error.BadRequestException;
@@ -23,7 +21,6 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.util.List;
 import java.util.UUID;
 
 @Slf4j
@@ -31,57 +28,34 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class AccountService {
 
+    private static final String DEFAULT_CURRENCY = "INR";
+
     private final AccountRepository accountRepository;
+    private final UserRepository userRepository;
 
     @Transactional
     public AccountResponse createAccount(CreateAccountRequest request) {
-        BigDecimal openingBalance = normalizeAmount(
-                request.getInitialBalance() == null ? BigDecimal.ZERO : request.getInitialBalance()
-        );
-        String currency = (request.getCurrency() == null || request.getCurrency().isBlank())
-                ? "INR"
-                : request.getCurrency().toUpperCase();
+        if (!userRepository.existsById(request.getUserId())) {
+            throw new ResourceNotFoundException("User not found with id: " + request.getUserId());
+        }
+
+        BigDecimal initialBalance = request.getInitialBalance() == null
+                ? BigDecimal.ZERO
+                : normalize(request.getInitialBalance());
+        String currency = normalizeCurrency(request.getCurrency());
 
         Account account = Account.builder()
+                .userId(request.getUserId())
                 .accountNumber(generateAccountNumber())
-                .holderName(request.getHolderName().trim())
-                .email(request.getEmail().trim().toLowerCase())
                 .accountType(request.getAccountType())
                 .status(AccountStatus.ACTIVE)
-                .balance(openingBalance)
+                .balance(initialBalance)
                 .currency(currency)
                 .build();
 
         Long id = accountRepository.insert(account);
-        if (openingBalance.compareTo(BigDecimal.ZERO) > 0) {
-            recordLedger(id, "CREDIT", openingBalance, openingBalance, "Opening deposit");
-        }
-
-        log.info("Created account id={} number={}", id, account.getAccountNumber());
+        log.info("Created account id={} number={} userId={}", id, account.getAccountNumber(), account.getUserId());
         return AccountResponse.from(requireAccount(id));
-    }
-
-    @Transactional
-    public int createAccountsBatch(List<CreateAccountRequest> requests) {
-        if (requests == null || requests.isEmpty()) {
-            throw new BadRequestException("Batch account list cannot be empty");
-        }
-
-        List<Account> accounts = requests.stream()
-                .map(req -> Account.builder()
-                        .accountNumber(generateAccountNumber())
-                        .holderName(req.getHolderName().trim())
-                        .email(req.getEmail().trim().toLowerCase())
-                        .accountType(req.getAccountType())
-                        .status(AccountStatus.ACTIVE)
-                        .balance(normalizeAmount(req.getInitialBalance() == null ? BigDecimal.ZERO : req.getInitialBalance()))
-                        .currency((req.getCurrency() == null || req.getCurrency().isBlank()) ? "INR" : req.getCurrency().toUpperCase())
-                        .build())
-                .toList();
-
-        int[] results = accountRepository.batchInsert(accounts);
-        log.info("Batch inserted {} accounts", results.length);
-        return results.length;
     }
 
     public AccountResponse getAccountById(Long id) {
@@ -89,105 +63,74 @@ public class AccountService {
     }
 
     public AccountResponse getAccountByNumber(String accountNumber) {
-        Account account = accountRepository.findByAccountNumber(accountNumber)
+        Account account = accountRepository.findByAccountNumber(accountNumber.trim())
                 .orElseThrow(() -> new ResourceNotFoundException("Account not found with number: " + accountNumber));
         return AccountResponse.from(account);
     }
 
-    public PageResult<AccountResponse> listAccounts(AccountStatus status, AccountType type, PageRequest pageRequest) {
-        PageResult<Account> page = accountRepository.findAllPaged(status, type, pageRequest);
-        List<AccountResponse> responses = page.content().stream()
-                .map(AccountResponse::from)
-                .toList();
-        return PageResult.of(responses, page.page(), page.size(), page.totalElements());
+    public PageResult<AccountResponse> listAccounts(
+            Long userId,
+            AccountStatus status,
+            AccountType type,
+            PageRequest pageRequest
+    ) {
+        PageResult<Account> page = accountRepository.findAllPaged(userId, status, type, pageRequest);
+        return new PageResult<>(
+                page.content().stream().map(AccountResponse::from).toList(),
+                page.page(),
+                page.size(),
+                page.totalElements(),
+                page.totalPages()
+        );
     }
 
     @Transactional
     public AccountResponse updateAccount(Long id, UpdateAccountRequest request) {
-        requireAccount(id);
-        accountRepository.updateDetails(id, request.getHolderName().trim(), request.getEmail().trim().toLowerCase());
+        Account existing = requireAccount(id);
+        String currency = request.getCurrency() == null
+                ? existing.getCurrency()
+                : normalizeCurrency(request.getCurrency());
+        accountRepository.update(id, request.getAccountType(), request.getStatus(), currency);
+        log.info("Updated account id={} type={} status={}", id, request.getAccountType(), request.getStatus());
         return AccountResponse.from(requireAccount(id));
     }
 
     @Transactional
-    public AccountResponse updateStatus(Long id, AccountStatus newStatus) {
-        requireAccount(id);
-        accountRepository.updateStatus(id, newStatus);
-        log.info("Updated account id={} status={}", id, newStatus);
+    public AccountResponse closeAccount(Long id) {
+        Account existing = requireAccount(id);
+        if (existing.getStatus() == AccountStatus.CLOSED) {
+            throw new BadRequestException("Account id=" + id + " is already CLOSED");
+        }
+        accountRepository.update(id, existing.getAccountType(), AccountStatus.CLOSED, existing.getCurrency());
+        log.info("Closed account id={}", id);
         return AccountResponse.from(requireAccount(id));
     }
 
     @Transactional
-    public AccountResponse deposit(Long id, AmountRequest request) {
-        Account account = requireActiveAccount(id);
-        BigDecimal amount = normalizeAmount(request.getAmount());
-        BigDecimal newBalance = account.getBalance().add(amount);
+    public AccountResponse adjustBalance(Long id, BalanceAdjustRequest request) {
+        Account account = requireAccount(id);
+        if (account.getStatus() != AccountStatus.ACTIVE) {
+            throw new BadRequestException("Account id=" + id + " is " + account.getStatus() + " and cannot be adjusted");
+        }
+
+        BigDecimal amount = normalize(request.getAmount());
+        BigDecimal newBalance;
+
+        if ("DEBIT".equalsIgnoreCase(request.getType())) {
+            if (account.getBalance().compareTo(amount) < 0) {
+                throw new InsufficientFundsException("Insufficient funds in account id: " + id);
+            }
+            newBalance = normalize(account.getBalance().subtract(amount));
+        } else if ("CREDIT".equalsIgnoreCase(request.getType())) {
+            newBalance = normalize(account.getBalance().add(amount));
+        } else {
+            throw new BadRequestException("Unsupported adjustment type: " + request.getType());
+        }
 
         accountRepository.updateBalance(id, newBalance);
-        String desc = resolveDescription(request.getDescription(), "Cash deposit");
-        recordLedger(id, "CREDIT", amount, newBalance, desc);
-
-        log.info("Deposited {} into account id={}", amount, id);
+        log.info("Adjusted balance for account id={} type={} amount={} newBalance={}",
+                id, request.getType(), amount, newBalance);
         return AccountResponse.from(requireAccount(id));
-    }
-
-    @Transactional
-    public AccountResponse withdraw(Long id, AmountRequest request) {
-        Account account = requireActiveAccount(id);
-        BigDecimal amount = normalizeAmount(request.getAmount());
-        if (account.getBalance().compareTo(amount) < 0) {
-            throw new InsufficientFundsException("Insufficient funds in account id: " + id);
-        }
-
-        BigDecimal newBalance = account.getBalance().subtract(amount);
-        accountRepository.updateBalance(id, newBalance);
-        String desc = resolveDescription(request.getDescription(), "Cash withdrawal");
-        recordLedger(id, "DEBIT", amount, newBalance, desc);
-
-        log.info("Withdrew {} from account id={}", amount, id);
-        return AccountResponse.from(requireAccount(id));
-    }
-
-    /**
-     * Atomically debits one account and credits another within a single DB transaction.
-     * Called synchronously by neo-transfer-service via RestTemplate.
-     */
-    @Transactional
-    public void transferBetweenAccounts(InternalTransferRequest request) {
-        if (request.getFromAccountId().equals(request.getToAccountId())) {
-            throw new BadRequestException("Source and destination accounts must be different");
-        }
-
-        Account source = requireActiveAccount(request.getFromAccountId());
-        Account destination = requireActiveAccount(request.getToAccountId());
-        BigDecimal amount = normalizeAmount(request.getAmount());
-
-        if (source.getBalance().compareTo(amount) < 0) {
-            throw new InsufficientFundsException("Insufficient funds in source account id: " + source.getId());
-        }
-
-        BigDecimal newSourceBalance = source.getBalance().subtract(amount);
-        BigDecimal newDestBalance = destination.getBalance().add(amount);
-
-        accountRepository.updateBalance(source.getId(), newSourceBalance);
-        accountRepository.updateBalance(destination.getId(), newDestBalance);
-
-        String desc = resolveDescription(request.getDescription(), "Account transfer");
-        recordLedger(source.getId(), "DEBIT", amount, newSourceBalance, desc + " -> " + destination.getAccountNumber());
-        recordLedger(destination.getId(), "CREDIT", amount, newDestBalance, desc + " <- " + source.getAccountNumber());
-
-        log.info("Transferred {} from account {} to account {}", amount, source.getId(), destination.getId());
-    }
-
-    public PageResult<LedgerEntryResponse> getLedger(Long accountId, PageRequest pageRequest) {
-        if (!accountRepository.existsById(accountId)) {
-            throw new ResourceNotFoundException("Account not found with id: " + accountId);
-        }
-        PageResult<LedgerEntry> page = accountRepository.findLedgerByAccountPaged(accountId, pageRequest);
-        List<LedgerEntryResponse> responses = page.content().stream()
-                .map(LedgerEntryResponse::from)
-                .toList();
-        return PageResult.of(responses, page.page(), page.size(), page.totalElements());
     }
 
     private Account requireAccount(Long id) {
@@ -195,35 +138,15 @@ public class AccountService {
                 .orElseThrow(() -> new ResourceNotFoundException("Account not found with id: " + id));
     }
 
-    private Account requireActiveAccount(Long id) {
-        Account account = requireAccount(id);
-        if (account.getStatus() != AccountStatus.ACTIVE) {
-            throw new BadRequestException("Account id " + id + " is not ACTIVE (current status: " + account.getStatus() + ")");
-        }
-        return account;
-    }
-
-    private void recordLedger(Long accountId, String entryType, BigDecimal amount, BigDecimal balanceAfter, String description) {
-        LedgerEntry entry = LedgerEntry.builder()
-                .accountId(accountId)
-                .entryType(entryType)
-                .amount(amount)
-                .balanceAfter(balanceAfter)
-                .description(description)
-                .build();
-        accountRepository.insertLedgerEntry(entry);
-    }
-
-    private String resolveDescription(String value, String fallback) {
-        return (value == null || value.isBlank()) ? fallback : value.trim();
-    }
-
-    private BigDecimal normalizeAmount(BigDecimal value) {
+    private BigDecimal normalize(BigDecimal value) {
         return value.setScale(4, RoundingMode.HALF_UP);
     }
 
+    private String normalizeCurrency(String currency) {
+        return (currency == null || currency.isBlank()) ? DEFAULT_CURRENCY : currency.trim().toUpperCase();
+    }
+
     private String generateAccountNumber() {
-        String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 8).toUpperCase();
-        return "NEO-" + suffix;
+        return "NEO-" + UUID.randomUUID().toString().replace("-", "").substring(0, 8).toUpperCase();
     }
 }

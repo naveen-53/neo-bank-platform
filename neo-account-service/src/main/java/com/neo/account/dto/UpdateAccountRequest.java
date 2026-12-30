@@ -1,7 +1,8 @@
 package com.neo.account.dto;
 
-import jakarta.validation.constraints.Email;
-import jakarta.validation.constraints.NotBlank;
+import com.neo.account.domain.AccountStatus;
+import com.neo.account.domain.AccountType;
+import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -14,11 +15,12 @@ import lombok.NoArgsConstructor;
 @AllArgsConstructor
 public class UpdateAccountRequest {
 
-    @NotBlank(message = "holderName is required")
-    @Size(max = 120, message = "holderName must be at most 120 characters")
-    private String holderName;
+    @NotNull(message = "accountType is required")
+    private AccountType accountType;
 
-    @NotBlank(message = "email is required")
-    @Email(message = "email must be valid")
-    private String email;
+    @NotNull(message = "status is required")
+    private AccountStatus status;
+
+    @Size(min = 3, max = 3, message = "currency must be a 3-letter code")
+    private String currency;
 }
